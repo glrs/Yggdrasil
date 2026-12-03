@@ -738,8 +738,8 @@ class TestRequestRows(ReaderTestCase):
         self.assertEqual((request.finished, request.outcome), (False, None))
         self.assertEqual(correlation.request_and_observation.verdict, "current")
 
-    def test_an_attempt_that_failed_fast_leaves_the_request_unfinished(self):
-        """A finished attempt is not a finished request."""
+    def test_a_failed_fast_attempt_whose_completion_is_not_recorded(self):
+        """Completion is read from the plan's tokens, never from the attempt."""
         plan_body = with_tokens(plan_document("approved"), 4, 3)
         observed = snapshot("finished_success")
         for path, value in (

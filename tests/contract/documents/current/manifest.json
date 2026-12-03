@@ -139,6 +139,20 @@
       "scenario": "continue_independent, finalized preflight rejection (dependency cycle)"
     },
     {
+      "expectation": "valid",
+      "file": "plan_document/fail_fast_failure.json",
+      "kind": "plan_document",
+      "provenance": "build_finalized_document, recording the engine's attempt, which stopped at the failure of demux with qc unreached",
+      "scenario": "fail_fast, finalized first failure"
+    },
+    {
+      "expectation": "valid",
+      "file": "plan_document/fail_fast_preflight_rejected.json",
+      "kind": "plan_document",
+      "provenance": "build_finalized_document, recording the engine's preflight rejection",
+      "scenario": "fail_fast, finalized preflight rejection (dependency cycle)"
+    },
+    {
       "expectation": "invalid",
       "file": "plan_document/non_string_step_id.json",
       "kind": "plan_document",

@@ -41,7 +41,11 @@ nothing is derived from it. A body that is not a JSON object is invalid and
 likewise yields no conclusion. The value helpers (:func:`generation_of`,
 :func:`finishes_request`, :func:`step_status`, :func:`partition_name`,
 :func:`snapshot_id`, :func:`snapshot_id_for`) check no version: they are for a
-caller that has already established the family.
+caller that has already established the family. :func:`finishes_request`
+applies the rule of the plan document's family to three values, and an
+attempt report carries no family while a snapshot's ``schema_version`` is its
+own kind's: its caller establishes the family from the plan document, and
+never decides from a report or a snapshot alone.
 
 **Guarantees.**
 

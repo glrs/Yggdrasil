@@ -24,14 +24,16 @@ recorded":
    not going to run, such as a duplicate, gets no execution ID and leaves no
    trace in reporting.
 3. **Interpretation.** The report's termination reason decides whether the
-   request finished, by the rule of ``finishes_request`` in
+   attempt finished its request, by the rule of ``finishes_request`` in
    ``yggdrasil.contract.read``, applied through its adapter for the ``flow``
    enums in ``yggdrasil/storage/plan_updates.py``; the type of any exception
-   does not, since a step body can raise any exception type itself. A
-   request is consumed when an attempt succeeds, when a
-   ``continue_independent`` attempt drains with failures, and when preflight
-   rejects a ``continue_independent`` plan. Any other ending leaves the token
-   untouched, so the plan stays eligible.
+   does not, since a step body can raise any exception type itself. An
+   attempt finishes its request when it succeeds, when it drains with
+   failures under ``continue_independent``, when it stops at its first step
+   failure under ``fail_fast``, and when preflight rejects the plan under
+   either policy. Any other ending, such as a cancelled attempt or one
+   aborted by an infrastructure failure, leaves the token untouched, so the
+   plan stays eligible.
 4. **Finalization.** A finished request is recorded through the plan store's
    generation-safe finalizer, with a bounded number of attempts.
 
@@ -76,12 +78,17 @@ Finalization retries:
     backend bounds its own calls: a CouchDB request times out after 60 s, and
     SQLite waits at most 5 s for a lock.
 
-    When no attempt records the result, or recording it is refused over the
-    plan's tokens, it is kept in memory as a pending finalization, and that is
-    established before the plan's guard is released. While it is pending, the
-    plan is never executed again. Reading the plan alone recognizes a document
-    that is no longer of a supported family, which drops the pending result
-    with a warning: it is never recorded and never retried, and its report
+    When no attempt confirms that the result is recorded, or recording it is
+    refused over the plan's tokens, it is kept in memory as a pending
+    finalization, and that is established before the plan's guard is
+    released. A store error does not show that the write is absent: it may
+    have landed and lost its acknowledgement, so whether the plan document
+    holds the result is not known. Nor does a refusal over the tokens: it
+    shows only that the refused call wrote nothing, and an earlier try may
+    still have written the result. While it is pending, the plan is never
+    executed again. Reading the plan alone recognizes a document that is no
+    longer of a supported family, which drops the pending result with a
+    warning: this coordinator does not retry it, and the attempt's report
     remains in the event spool. A read whose answer is not the plan's stored
     document says nothing about the plan and keeps the result pending. Reading
     the plan also recognizes a regeneration, which ends the pending state
@@ -93,10 +100,14 @@ Finalization retries:
     finalization first, with one more bounded cycle, and runs the newer
     request only once the old result is recorded or definitively rejected.
     Each newer run token buys one such cycle: repeated requests, for the
-    pending run token or for one that already had its cycle, change nothing
-    and retry nothing. A pending result does not survive a restart; the
-    request is then still eligible, so it may run again, and realm
-    idempotency remains the protection against repeated side effects.
+    pending run token or for one no newer than the last token that had its
+    cycle, change nothing and retry nothing. A restart loses the pending
+    result and nothing else; the plan document then decides. If the write
+    had landed, the request is finished and does not run. If it had not, and
+    that request is still the open one, the plan is eligible and may run
+    again; if a newer run token is open, that request is the one that may
+    run. Realm idempotency remains the protection against repeated side
+    effects.
 
     The plan is read only when it is handed to the coordinator, and
     PlanWatcher does not hand over a document outside the supported families:
@@ -105,6 +116,20 @@ Finalization retries:
     over without a watcher. Otherwise the result stays pending until a later
     change hands the plan over again, and that read settles it by the rules
     above.
+
+Resolving line:
+    Every request ends with one line that says how it was resolved. After an
+    attempt that finished its request, that line says which of four things
+    is known about the result: it is recorded and no newer request is open;
+    it is recorded and a newer run token, named in the line, is already open;
+    recording it could not be confirmed, so it is kept pending; or recording
+    it was refused for good, with the finalizer's reason, and nothing is kept
+    pending. Each is worded the same whatever the attempt's ending, and none
+    says more about the plan document than the coordinator knows. A result
+    refused over the plan's tokens is kept pending too, and its line says
+    that recording was refused over the tokens, with the finalizer's refusal.
+    The refused call wrote nothing, but an earlier try may have written the
+    result, so that line does not say whether the plan document holds it.
 """
 
 from __future__ import annotations
@@ -227,7 +252,7 @@ class ExecutionStatus(str, Enum):
             absent, invalid, or a family this process does not support. It
             is checked before anything else the document says. Nothing ran
             and nothing was written. A pending finalization of the plan, if
-            there was one, was dropped: it is never recorded.
+            there was one, was dropped: this coordinator does not retry it.
         NOT_AUTHORIZED: The plan is not the caller's to execute: its execution
             authority or owner differs from the caller's claim.
         NOT_ELIGIBLE: The plan is not approved, its execution tokens are not
@@ -246,26 +271,33 @@ class ExecutionStatus(str, Enum):
             admit the request from, or no execution ID could be allocated and
             reserved for it. Nothing ran; the plan stays eligible.
         FINALIZED: The attempt finished its request and the result is
-            recorded, consuming the token. The report's outcome says whether it
-            succeeded.
+            recorded for the request the attempt was admitted with, consuming
+            that token. That need not be the latest request: a run token
+            raised during the attempt stays open, and the finalization's
+            ``stored_run_token`` names it. The report's outcome says whether
+            the attempt succeeded.
         UNFINISHED: The attempt ended without finishing its request, other
-            than by cancellation: a ``fail_fast`` step failure or preflight
-            rejection, or an orchestration failure. Nothing was recorded; the
-            plan stays eligible.
+            than by cancellation: an infrastructure failure aborted it, or the
+            engine did not close or return its report. Nothing was recorded;
+            the plan stays eligible.
         CANCELLED: The attempt was interrupted before it drained: by
             cooperative cancellation, or by a step raising a control-flow
             exception such as its own ``asyncio.CancelledError``. Or it never
             started, because cancellation came first. Nothing was recorded;
             the plan stays eligible.
-        FINALIZATION_PENDING: The attempt finished its request but its result
-            could not be recorded: the plan store failed, or the plan's tokens
-            are not a valid pair, or would not be once the result is recorded.
-            It is retained in memory, and the plan is not executed again while
-            it is.
+        FINALIZATION_PENDING: The attempt finished its request, but recording
+            its result could not be confirmed, or was refused over the plan's
+            tokens: they are not a valid pair, or would not be once the result
+            is recorded. A store error does not show that the write is
+            absent; it may have landed and lost its acknowledgement. A refusal
+            over the tokens shows that the refused call wrote nothing, not
+            that an earlier try did. The result is retained in memory, and
+            the plan is not executed again while it is.
         SUPERSEDED: The attempt finished its request but recording it was
             refused for good: the plan was regenerated or deleted, it is no
             longer of the family it was admitted under, its authority
-            changed, or another execution recorded the request first.
+            changed, or another execution recorded the request first. Nothing
+            is kept pending, and the result is not recorded later.
     """
 
     NOT_FOUND = "not_found"
@@ -293,6 +325,8 @@ class ExecutionResult:
         report: The report of the attempt this result is about, if an attempt
             ran (or, for a pending finalization, the retained attempt's).
         finalization: How the last finalization call resolved, if one did.
+            For a recorded result it carries the plan's stored ``run_token``,
+            which says whether a newer request is open.
     """
 
     plan_doc_id: str
@@ -339,7 +373,10 @@ class _Admission:
 
 @dataclass(frozen=True)
 class _PendingFinalization:
-    """A finished request whose result could not be recorded yet.
+    """A finished request whose result is kept pending.
+
+    Its recording could not be confirmed, or was refused over the plan's
+    tokens.
 
     Attributes:
         request: The finalization to record. Its identity never changes while
@@ -347,8 +384,8 @@ class _PendingFinalization:
         report: The report of the attempt that finished the request.
         retried_for: The newest run token whose request has already been
             spent on retrying this finalization, if any. Each newer request
-            buys at most one bounded retry cycle, so repeated events for a run
-            token that already had its cycle retry nothing.
+            buys at most one bounded retry cycle, so events for that run
+            token, or for an older one, retry nothing.
     """
 
     request: ExecutionFinalization
@@ -449,9 +486,11 @@ def _log_level(result: ExecutionResult) -> int:
     A finalized request is logged by how its attempt ended. Success is INFO. An
     attempt that drained its dependency graph (COMPLETED) with a failed outcome
     is WARNING: under ``continue_independent`` that is a normal ending, recorded
-    truthfully, not a malfunction. Any other finalized ending, such as a
-    preflight rejection, or one without a report to judge by, stays ERROR.
-    Every other resolution has its level in ``_LOG_LEVELS``.
+    truthfully, not a malfunction. Every other finalized ending is ERROR: a
+    ``fail_fast`` attempt that stopped at its first step failure, before the
+    plan's work was done; a preflight rejection, under either policy; and a
+    result without a report to judge by. Every other resolution has its level
+    in ``_LOG_LEVELS``.
 
     Args:
         result: The request's resolution.
@@ -660,14 +699,15 @@ class PlanExecutionCoordinator:
         return plan_doc_id in self._slots
 
     def pending_finalization(self, plan_doc_id: str) -> ExecutionFinalization | None:
-        """Return the plan's retained, unrecorded finalization, if it has one.
+        """Return the plan's pending finalization, if it has one.
 
         Args:
             plan_doc_id: The plan document.
 
         Returns:
-            ExecutionFinalization | None: The finalization kept after its
-            bounded attempts failed; None if there is none.
+            ExecutionFinalization | None: The finalization kept because
+            recording it could not be confirmed, or was refused over the
+            plan's tokens; None if there is none.
         """
         pending = self._pending.get(plan_doc_id)
         return pending.request if pending is not None else None
@@ -873,8 +913,11 @@ class PlanExecutionCoordinator:
         A document whose ``schema_version`` is absent, invalid or names a
         family this process does not support is not executed. A pending
         finalization of the plan is dropped with a warning: recording it would
-        write into a document this process cannot interpret, so it is never
-        recorded and never retried. Nothing is written either way.
+        write into a document this process cannot interpret, so this
+        coordinator does not retry it. For a result kept pending because a
+        try could not be confirmed, whether that try landed is not known, so
+        the warning says nothing about what the document holds. Nothing is
+        written either way.
 
         Eligibility checks the family first, so PlanWatcher, through which
         both the daemon and run-once hand plans over, refuses such a document
@@ -904,8 +947,9 @@ class PlanExecutionCoordinator:
             self._logger.warning(
                 "Dropping the pending finalization of execution '%s': the "
                 "schema_version of plan '%s' is now %s, so it is %s (supported "
-                "plan-document families: %s). The result is not recorded and is "
-                "not retried; its report remains in the event spool",
+                "plan-document families: %s). This coordinator will not retry "
+                "this finalization. The attempt report remains in the event "
+                "spool",
                 pending.request.execution_id,
                 plan_doc_id,
                 describe_schema_version(version),
@@ -1172,6 +1216,30 @@ class PlanExecutionCoordinator:
     ) -> ExecutionResult:
         """Record a finished request, or explain why the request is not finished.
 
+        For a finished request, the result's message says which of four
+        things is known about its result, in the same words whatever the
+        attempt's ending:
+
+        - recorded, and the plan's stored run token is the one the attempt
+          was admitted with: FINALIZED. A failure runs again only on a new
+          request;
+        - recorded, and the stored run token is higher: FINALIZED. The
+          newer token is named as already requested and still open, and no
+          new request is asked for. Whether this process runs it depends on
+          the caller: the daemon admits it like any open request, and a
+          run-once session, which has completed the plan, does not;
+        - no finalization call resolved: FINALIZATION_PENDING. Recording could
+          not be confirmed, which does not say that the result is absent;
+        - SUPERSEDED: recording was refused for good, with the finalizer's
+          message, which names the generation, the token and the reason.
+          Nothing is kept pending.
+
+        A refusal over the plan's tokens is FINALIZATION_PENDING too. The
+        message says that recording was refused over the tokens, and gives
+        the finalizer's refusal. The refused call wrote nothing, but an
+        earlier try may have written the result, so the message does not
+        say that the result is absent.
+
         Args:
             plan_doc_id: The plan document.
             context: The ended attempt's context; its report is closed.
@@ -1212,14 +1280,19 @@ class PlanExecutionCoordinator:
             # Established before _coordinate releases the plan, so no request
             # can slip in between and run the plan again.
             self._pending[plan_doc_id] = _PendingFinalization(request, report)
-            refusal = "" if final is None else f" ({final.message})"
+            if final is None:
+                state = "recording its result could not be confirmed"
+            else:
+                state = (
+                    "recording its result was refused over the plan's tokens "
+                    f"({final.message})"
+                )
             return ExecutionResult(
                 plan_doc_id,
                 ExecutionStatus.FINALIZATION_PENDING,
                 f"Plan '{plan_doc_id}' {_describe_attempt(report)} finished, but "
-                f"its result could not be recorded{refusal}; keeping it pending, "
-                "and not executing the plan again until it is recorded or "
-                "superseded",
+                f"{state}; keeping it pending, and not executing the plan again "
+                "while it is pending",
                 report=report,
                 finalization=final,
             )
@@ -1228,21 +1301,30 @@ class PlanExecutionCoordinator:
                 plan_doc_id,
                 ExecutionStatus.SUPERSEDED,
                 f"Plan '{plan_doc_id}' {_describe_attempt(report)} finished, but "
-                f"its result was not recorded: {final.message}",
+                f"recording its result was refused for good: {final.message}; "
+                "nothing is kept pending",
                 report=report,
                 finalization=final,
             )
         if outcome is ExecutionOutcome.SUCCEEDED:
             summary = f"✓ Plan '{plan_doc_id}' execution succeeded"
-            rerun = ""
         else:
             summary = f"✗ Plan '{plan_doc_id}' execution finished with failures"
-            rerun = "; the plan runs again only on a new run request"
+        stored_run_token = final.stored_run_token
+        assert stored_run_token is not None  # a recorded result carries it
+        if stored_run_token > request.run_token:
+            after = (
+                f"; run_token {stored_run_token} is already requested and still open"
+            )
+        elif outcome is ExecutionOutcome.SUCCEEDED:
+            after = ""
+        else:
+            after = "; the plan runs again only on a new run request"
         return ExecutionResult(
             plan_doc_id,
             ExecutionStatus.FINALIZED,
             f"{summary}: {_describe_attempt(report)}; recorded "
-            f"executed_run_token={request.run_token}{rerun}",
+            f"executed_run_token={request.run_token}{after}",
             report=report,
             finalization=final,
         )
@@ -1272,9 +1354,14 @@ class PlanExecutionCoordinator:
         A newer run token in the same generation retries the pending
         finalization first: that newer request is the explicit action that
         pending results wait for, and it buys exactly one bounded retry cycle.
-        Any other request, for the pending run token or for one that already
-        had its cycle, leaves the pending result untouched and retries
-        nothing, however often it is repeated.
+        Any other request, for the pending run token or for one no newer than
+        the last token that had its cycle, leaves the pending result untouched
+        and retries nothing, however often it is repeated. Before any token has
+        had its cycle, the line for the pending run token says that a newer run
+        request retries the finalization first. After one has, the line for
+        every such request, the pending run token's too, names that token,
+        which a further request has to be newer than, and, if it is another,
+        the token handed over, which waits.
 
         Args:
             plan_doc_id: The plan document.
@@ -1283,7 +1370,7 @@ class PlanExecutionCoordinator:
 
         Raises:
             _CycleStopped: FINALIZATION_PENDING, if the pending result is still
-                unrecorded and still valid.
+                neither confirmed as recorded nor settled.
         """
         pending = self._pending[plan_doc_id]
         request = pending.request
@@ -1315,8 +1402,8 @@ class PlanExecutionCoordinator:
             and verdict.status is FinalizationStatus.INVALID_CONTROL_STATE
         ):
             raise still_pending(
-                f"recording it is refused ({verdict.message}); not executing the "
-                "plan until it is recorded or superseded"
+                f"recording it is refused over the plan's tokens ({verdict.message}); "
+                "not executing the plan while it is pending"
             )
         if verdict is not None:
             del self._pending[plan_doc_id]
@@ -1328,15 +1415,28 @@ class PlanExecutionCoordinator:
             return
         requested_token = token_pair(doc).run
         assert requested_token is not None  # judged above: the pair is valid
+        # A spent cycle is checked first: once a newer token has had it, only a
+        # request newer than that token retries, whichever token is handed over
+        # now, the pending one included.
+        retried_for = pending.retried_for
+        if retried_for is not None and requested_token == retried_for:
+            raise still_pending(
+                f"run_token {requested_token} already had its retry, which could "
+                "not confirm the recording; only a newer run request retries it "
+                "again"
+            )
+        if retried_for is not None and requested_token < retried_for:
+            # The tokens were lowered: the retry was run_token retried_for's.
+            raise still_pending(
+                f"run_token {retried_for} already had its retry, which could not "
+                f"confirm the recording, so run_token {requested_token} waits; "
+                f"only a run request newer than run_token {retried_for} retries "
+                "it again"
+            )
         if requested_token <= request.run_token:
             raise still_pending(
                 "not executing the plan again; a newer run request retries the "
                 "finalization first"
-            )
-        if pending.retried_for is not None and requested_token <= pending.retried_for:
-            raise still_pending(
-                f"run_token {requested_token} already had its retry, which "
-                "failed; only a newer run request retries it again"
             )
 
         self._logger.info(
@@ -1352,8 +1452,9 @@ class PlanExecutionCoordinator:
         final = await self._finalize(request, cancel_event)
         if final is None:
             raise still_pending(
-                f"recording it failed again, so run_token {requested_token} "
-                "waits; only a newer run request retries it again"
+                "recording it could not be confirmed on retry, so run_token "
+                f"{requested_token} waits; only a newer run request retries it "
+                "again"
             )
         if final.status is FinalizationStatus.INVALID_CONTROL_STATE:
             raise still_pending(

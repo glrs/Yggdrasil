@@ -880,7 +880,8 @@ class TestHistories(HistoryTestCase):
         assert plan_steps is not None and observed_steps is not None
         self.assertEqual(plan_steps[0].name, "prepare")
         self.assertEqual(observed_steps[0].name, "prepare" if events else None)
-        # A fail-fast failure does not finish its request.
+        # The plan document records no completion, so its request is not
+        # finished, whatever the snapshot shows of the attempt.
         assert correlation.plan.request is not None
         self.assertIs(correlation.plan.request.finished, False)
 

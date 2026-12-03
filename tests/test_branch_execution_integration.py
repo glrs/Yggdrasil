@@ -481,7 +481,9 @@ class DaemonScenarios:
         self.assert_snapshot_shows(snapshot, report.to_dict())
         self.assert_runs_belong_to(snapshot, report.execution_id)
 
-    def test_fail_fast_policy_stops_at_the_first_failure_and_stays_eligible(self):
+    def test_fail_fast_policy_stops_at_the_first_failure_and_finishes_its_request(
+        self,
+    ):
         # The same plan under the legacy policy, named by the scenario.
         doc = self.plan(scenario("branch_failure", failure_policy="fail_fast"))
         self.assertEqual(doc["plan"]["failure_policy"], "fail_fast")
@@ -489,7 +491,7 @@ class DaemonScenarios:
         with self.assertLogs(CORE_LOGGER, level=logging.ERROR):
             result = self.execute_as_daemon()
 
-        self.assertEqual(result.status, ExecutionStatus.UNFINISHED)
+        self.assertEqual(result.status, ExecutionStatus.FINALIZED, result.message)
         report = result.report
         assert report is not None
         self.assertEqual(report.termination_reason, TerminationReason.FAILED_FAST)
@@ -500,10 +502,13 @@ class DaemonScenarios:
         # Work the failure cut short is unreached, not blocked.
         self.assertEqual(report.unreached_step_ids, LANE_STEPS)
         self.assertEqual(self.events_of_type("step.blocked", report), [])
-        stored = self.stored()
-        self.assertEqual(stored["executed_run_token"], -1)
-        self.assertNotIn("last_finalized_execution", stored)
-        self.assertTrue(is_eligible(stored))
+        # The failure finishes the request: it is recorded, and the plan runs
+        # again only on a new request.
+        self.assert_recorded(report, run_token=0)
+        self.assertEqual(
+            self.stored()["last_finalized_execution"]["termination_reason"],
+            "failed_fast",
+        )
 
         self.assert_correlated(report)
         self.assert_one_record_each(report)

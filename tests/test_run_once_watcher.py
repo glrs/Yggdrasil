@@ -58,7 +58,10 @@ def _complete_attempt(plan: Plan, *, context: AttemptContext) -> AttemptReport:
     return report
 
 
-_COMMITTED = FinalizationResult(status=FinalizationStatus.COMMITTED, message="ok")
+# A recorded result for a plan whose run_token is 0, with no newer request.
+_COMMITTED = FinalizationResult(
+    status=FinalizationStatus.COMMITTED, message="ok", stored_run_token=0
+)
 
 # What a mocked engine's reserve_execution_id returns: a reserved canonical ID.
 _RESERVED = ("20260924T120000000000Z_c68e", True)

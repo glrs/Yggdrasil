@@ -270,6 +270,66 @@ class PlanStoreContract:
         self.assertEqual(stored["executed_run_token"], 0)
         self.assertTrue(is_eligible(stored))
 
+    # ----- finalization: the stored run token -----
+
+    def test_a_recorded_result_carries_the_plans_run_token(self):
+        # The run token in the document that holds the completion says
+        # whether a newer request is open. The write leaves it as it was.
+        for case, raised_to, stored_run_token in (
+            ("no newer request", None, 0),
+            ("a newer request after admission", 1, 1),
+        ):
+            with self.subTest(case):
+                request = finalization_for(self.save())  # captured at run_token 0
+                if raised_to is not None:
+                    self.external_update(run_token=raised_to)
+                before = self.plans.fetch_plan(PLAN_ID)
+
+                result = self.plans.finalize_execution(request)
+
+                self.assertEqual(result.status, FinalizationStatus.COMMITTED)
+                self.assertEqual(result.stored_run_token, stored_run_token)
+                stored = self.plans.fetch_plan(PLAN_ID)
+                self.assertEqual(self.write_count(stored), self.write_count(before) + 1)
+                self.assertEqual(
+                    (stored["run_token"], stored["executed_run_token"]),
+                    (stored_run_token, 0),
+                )
+
+    def test_a_replayed_completion_carries_the_run_token_as_stored_then(self):
+        request = finalization_for(self.save())
+        first = self.plans.finalize_execution(request)
+        self.assertEqual(first.stored_run_token, 0)
+        self.external_update(run_token=2)
+        raised = self.plans.fetch_plan(PLAN_ID)
+
+        result = self.plans.finalize_execution(request)
+
+        self.assertEqual(result.status, FinalizationStatus.ALREADY_COMMITTED)
+        self.assertEqual(result.stored_run_token, 2)
+        self.assertEqual(self.plans.fetch_plan(PLAN_ID), raised)
+
+    def test_a_completion_found_on_the_conflict_reread_carries_its_run_token(self):
+        # The call's own completion lands between its read and its write, and
+        # a newer request follows it: the reread finds the completion, and the
+        # newer token beside it.
+        request = finalization_for(self.save())
+
+        def land_then_raise() -> None:
+            self.plans.finalize_execution(request)
+            self.external_update(run_token=1)
+
+        self.after_next_read(land_then_raise)
+
+        result = self.plans.finalize_execution(request)
+
+        self.assertEqual(result.status, FinalizationStatus.ALREADY_COMMITTED)
+        self.assertEqual(result.stored_run_token, 1)
+        stored = self.plans.fetch_plan(PLAN_ID)
+        self.assertEqual((stored["run_token"], stored["executed_run_token"]), (1, 0))
+        # One save, the call's own completion and the newer request.
+        self.assertEqual(self.write_count(stored), 3)
+
     # ----- finalization: idempotency -----
 
     def test_replaying_a_committed_completion_writes_nothing(self):

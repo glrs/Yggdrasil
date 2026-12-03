@@ -218,6 +218,12 @@ class TestFinishesRequest(ConformingBuilders):
                 TerminationReason.PREFLIGHT_REJECTED,
                 CONTINUE_INDEPENDENT_POLICY,
             ),
+            (ExecutionOutcome.FAILED, TerminationReason.FAILED_FAST, FAIL_FAST_POLICY),
+            (
+                ExecutionOutcome.FAILED,
+                TerminationReason.PREFLIGHT_REJECTED,
+                FAIL_FAST_POLICY,
+            ),
         }
         for combination in itertools.product(
             ExecutionOutcome,
@@ -280,6 +286,8 @@ class TestExecutionFinalization(ConformingBuilders):
     def test_finished_requests_can_be_finalized(self):
         cases = {
             "fail_fast success": (make_plan(), SUCCEEDED),
+            "fail_fast failure": (make_plan(), FAILED_FAST),
+            "fail_fast preflight rejection": (make_plan(), PREFLIGHT_REJECTED),
             "continuation success": (continuation_plan(), SUCCEEDED),
             "drained continuation failure": (continuation_plan(), DRAINED_FAILURE),
             "continuation preflight rejection": (
@@ -297,8 +305,8 @@ class TestExecutionFinalization(ConformingBuilders):
 
     def test_unfinished_requests_are_refused(self):
         cases = {
-            "fail_fast failure": (make_plan(), FAILED_FAST),
-            "fail_fast preflight rejection": (make_plan(), PREFLIGHT_REJECTED),
+            "cancelled fail_fast": (make_plan(), CANCELLED),
+            "fail_fast orchestration error": (make_plan(), ORCHESTRATION_ERROR),
             "cancelled continuation": (continuation_plan(), CANCELLED),
             "continuation orchestration error": (
                 continuation_plan(),
@@ -433,34 +441,58 @@ class TestExecutionFinalization(ConformingBuilders):
 class TestFinalizationResult(ConformingBuilders):
     """Result invariants."""
 
+    RECORDED = (FinalizationStatus.COMMITTED, FinalizationStatus.ALREADY_COMMITTED)
+
+    def result(self, status: FinalizationStatus, **fields: Any) -> FinalizationResult:
+        """A result of status with every field it requires, as fields override."""
+        required: dict[str, Any] = {
+            "reason": (
+                SupersessionReason.PLAN_MISSING
+                if status is FinalizationStatus.SUPERSEDED
+                else None
+            ),
+            "stored_run_token": 0 if status in self.RECORDED else None,
+        }
+        return FinalizationResult(status=status, message="x", **{**required, **fields})
+
     def test_reason_is_required_exactly_for_supersession(self):
-        with self.assertRaises(ValueError):
-            FinalizationResult(status=FinalizationStatus.SUPERSEDED, message="x")
+        with self.assertRaisesRegex(ValueError, "supersession reason"):
+            self.result(FinalizationStatus.SUPERSEDED, reason=None)
         for status in (
             FinalizationStatus.COMMITTED,
             FinalizationStatus.ALREADY_COMMITTED,
             FinalizationStatus.CONFLICT,
             FinalizationStatus.INVALID_CONTROL_STATE,
         ):
-            with self.subTest(status=status), self.assertRaises(ValueError):
-                FinalizationResult(
-                    status=status,
-                    message="x",
-                    reason=SupersessionReason.PLAN_MISSING,
-                )
+            with (
+                self.subTest(status=status),
+                self.assertRaisesRegex(ValueError, "supersession reason"),
+            ):
+                self.result(status, reason=SupersessionReason.PLAN_MISSING)
+
+    def test_stored_run_token_is_required_exactly_for_a_recorded_result(self):
+        # Only a recorded result names the plan's stored run_token: the
+        # document that holds the completion is what it is read from.
+        for status in FinalizationStatus:
+            with self.subTest(status=status):
+                if status in self.RECORDED:
+                    self.assertEqual(
+                        self.result(status, stored_run_token=3).stored_run_token, 3
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "requires the plan's stored run_token"
+                    ):
+                        self.result(status, stored_run_token=None)
+                else:
+                    self.assertIsNone(self.result(status).stored_run_token)
+                    with self.assertRaisesRegex(
+                        ValueError, "cannot carry the plan's stored run_token"
+                    ):
+                        self.result(status, stored_run_token=0)
 
     def test_only_committed_statuses_count_as_recorded(self):
         recorded = {
-            status: FinalizationResult(
-                status=status,
-                message="x",
-                reason=(
-                    SupersessionReason.PLAN_MISSING
-                    if status is FinalizationStatus.SUPERSEDED
-                    else None
-                ),
-            ).recorded
-            for status in FinalizationStatus
+            status: self.result(status).recorded for status in FinalizationStatus
         }
         self.assertEqual(
             recorded,

@@ -37,7 +37,9 @@ jobs:
           path: site
 
   deploy:
-    if: github.repository == 'NationalGenomicsInfrastructure/Yggdrasil'
+    # Publishes from main only. A run started by hand from another branch
+    # builds the site and deploys nothing, so unreleased pages are not published.
+    if: github.repository == 'NationalGenomicsInfrastructure/Yggdrasil' && github.ref == 'refs/heads/main'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

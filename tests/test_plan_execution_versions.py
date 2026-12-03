@@ -11,7 +11,8 @@ The family is checked first, on every read a cycle decides from: before a
 pending result is settled and before admission. A document whose
 ``schema_version`` is absent, invalid or names an unsupported family is not
 executed (UNSUPPORTED_DOCUMENT), and a pending result for it is dropped with a
-warning, never recorded or retried. The family is captured at admission, and
+warning: the coordinator does not retry it, and says nothing of whether an
+unconfirmed write had landed. The family is captured at admission, and
 the finalizer writes only into a document still of that family. A supported
 document without a generation is refused, and nothing gives it one. Every
 refusal leaves the stored document as it was, and other plans in the same
@@ -27,13 +28,11 @@ approved, it is superseded without being written into the new generation.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import unittest
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import Mock
 
 from tests.execution_support import (
     COORDINATOR_LOGGER,
@@ -44,7 +43,6 @@ from tests.execution_support import (
     CouchBackend,
     SQLiteBackend,
     chain_plan,
-    run_bounded,
 )
 from yggdrasil.contract.read import UNSUPPORTED_DOCUMENT, eligibility
 from yggdrasil.daemon.plan_execution import (
@@ -61,11 +59,6 @@ from yggdrasil.flow.events.attempt_records import (
 from yggdrasil.storage.errors import PlanStoreError
 from yggdrasil.storage.plan_documents import build_plan_document
 from yggdrasil.storage.plan_updates import SupersessionReason
-from yggdrasil.storage.protocols import PlanChangeSource
-from yggdrasil.watchers.backends.base import RawWatchEvent
-from yggdrasil.watchers.backends.checkpoint_store import InMemoryCheckpointStore
-from yggdrasil.watchers.events import YggdrasilEvent
-from yggdrasil.watchers.plan_watcher import PlanWatcher
 
 # Stands for a field removed from the stored document.
 ABSENT = object()
@@ -136,40 +129,6 @@ class VersionTestCase(ControlTestCase):
         # The family the request was admitted under travels with it.
         self.assertEqual(pending.schema_version, 1)
         return result
-
-    def observe(self, plan_id: str = PLAN_ID) -> list[ExecutionResult]:
-        """Have the daemon's PlanWatcher evaluate the stored plan as a change.
-
-        The watcher hands each event it emits to the coordinator, as the
-        daemon's handler does, and the cycles it starts are awaited.
-
-        Args:
-            plan_id: The plan whose stored document changed.
-
-        Returns:
-            list[ExecutionResult]: How each request the watcher handed over
-            was resolved; empty when it handed none over.
-        """
-        submitted: list[asyncio.Future[ExecutionResult]] = []
-
-        def on_event(event: YggdrasilEvent) -> None:
-            plan_doc_id = event.payload["plan_doc_id"]
-            submitted.append(self.coordinator.submit(plan_doc_id, DAEMON_CLAIM))
-
-        watcher = PlanWatcher(
-            on_event=on_event,
-            plan_store=self.backend.plans,
-            change_source=Mock(spec=PlanChangeSource),
-            checkpoint_store=InMemoryCheckpointStore(),
-            execution_authority_filter="daemon",
-        )
-        change = RawWatchEvent(id=plan_id, doc=self.raw(plan_id), seq=None)
-
-        async def scenario() -> list[ExecutionResult]:
-            await watcher._evaluate_change(change)
-            return [await asyncio.shield(future) for future in submitted]
-
-        return run_bounded(scenario())
 
     def published_report(self, result: ExecutionResult) -> dict[str, Any]:
         """Return the report that result's attempt published to the spool."""
@@ -394,15 +353,20 @@ class VersionScenarios:
                 self.assertIsNone(self.coordinator.pending_finalization(plan_id))
                 # Read once; the result was neither retried nor recorded.
                 self.assertEqual(self.journal, ["read"])
-                (dropped,) = [line for line in logs.output if "Dropping" in line]
+                (dropped,) = [
+                    record
+                    for record in logs.records
+                    if record.getMessage().startswith("Dropping")
+                ]
+                self.assertEqual(dropped.levelno, logging.WARNING)
                 for text in (
                     f"execution '{execution_id}'",
                     f"plan '{plan_id}' is now {shown}, so it is {state}",
                     SUPPORTED,
-                    "not recorded and is not retried",
-                    "report remains in the event spool",
+                    "This coordinator will not retry this finalization.",
+                    "The attempt report remains in the event spool",
                 ):
-                    self.assertIn(text, dropped)
+                    self.assertIn(text, dropped.getMessage())
                 self.assertEqual(
                     self.published_report(pending), pending.report.to_dict()
                 )
@@ -416,6 +380,49 @@ class VersionScenarios:
                 self.assertEqual(repeated.status, ExecutionStatus.UNSUPPORTED_DOCUMENT)
                 self.assertFalse(any("Dropping" in line for line in again.output))
         self.assert_a_valid_plan_still_runs()
+
+    def test_a_pending_result_whose_write_landed_is_dropped_without_a_write(self):
+        # The write lands and its acknowledgement is lost, so the result is
+        # kept pending; then another writer moves the plan out of the family.
+        # The document holds the result, and the warning that drops it must
+        # not say otherwise.
+        self.save()
+        self.store.commit_then_fail_finalize(PlanStoreError("permission denied"))
+        pending = self.execute()
+        self.assertEqual(
+            pending.status, ExecutionStatus.FINALIZATION_PENDING, pending.message
+        )
+        execution_id = pending.report.execution_id
+        self.remark(PLAN_ID, 2)
+        del self.journal[:]
+
+        with (
+            self.nothing_changes(PLAN_ID),
+            self.assertLogs(COORDINATOR_LOGGER, level=logging.WARNING) as logs,
+        ):
+            result = self.execute()
+
+        self.assertEqual(
+            result.status, ExecutionStatus.UNSUPPORTED_DOCUMENT, result.message
+        )
+        self.assertIsNone(self.coordinator.pending_finalization(PLAN_ID))
+        self.assertEqual(self.journal, ["read"])
+        stored = self.stored()
+        self.assertEqual(stored["executed_run_token"], 0)
+        self.assertEqual(
+            stored["last_finalized_execution"]["execution_id"], execution_id
+        )
+        (record,) = [
+            record
+            for record in logs.records
+            if record.getMessage().startswith("Dropping")
+        ]
+        self.assertEqual(record.levelno, logging.WARNING)
+        dropped = record.getMessage()
+        self.assertIn(f"execution '{execution_id}'", dropped)
+        self.assertIn("This coordinator will not retry this finalization.", dropped)
+        self.assertNotIn("not recorded", dropped)
+        self.assertNotIn("never recorded", dropped)
 
     def test_nothing_is_admitted_when_the_plan_leaves_the_family_while_settling(
         self,

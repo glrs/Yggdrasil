@@ -77,10 +77,10 @@ yggdrasil run-doc DOC_ID [--plan-only | --run-once] [--force] [--timeout SECONDS
 | Code | Meaning |
 |------|---------|
 | `0`  | Every plan ran, succeeded, and has its result recorded |
-| `1`  | Any other ending for any plan. That includes a `continue_independent` plan that finished its healthy branches but had failed or blocked steps, a result that could not be recorded, and a plan still unapproved, or still refused for its `schema_version`, at the timeout |
+| `1`  | Any other ending for any plan. That includes a plan that failed, under either policy: a `fail_fast` plan that stopped at its first failure, or a `continue_independent` plan that finished its healthy branches but had failed or blocked steps. It also includes a result whose recording could not be confirmed or was refused, and a plan still unapproved, or still refused for its `schema_version`, at the timeout |
 | `130` | Interrupted with Ctrl-C. No new plan or step starts, the running step finishes, and unfinished plans stay eligible |
 
-An exit code of `1` from a `continue_independent` plan does not mean its work stopped early: every branch that could run did, and the request is recorded as finished with a failed outcome. See [Plan Execution](../reference/plan_execution.md) for how to rerun it.
+An exit code of `1` says that a plan did not succeed. It does not say that the result was stored, nor that the work stopped early: a `continue_independent` plan runs every branch that can run. The session's log line for each plan says what is known about its result (see [When a result cannot be recorded](../reference/plan_execution.md#when-a-result-cannot-be-recorded)), and [Requesting a rerun](../reference/plan_execution.md#requesting-a-rerun) says how to run it again.
 
 A plan whose stored `schema_version` is absent, invalid or unsupported is not executable either, for example when another writer changed it after this command planned it. The session's watcher logs a WARNING as soon as it sees such a plan, containing `Plan '<plan_id>' is not executed: its schema_version is`, and the session keeps waiting: if it later observes the plan eligible, it executes it; otherwise it exits `1` at the timeout set by `--timeout`.
 

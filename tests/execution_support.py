@@ -25,13 +25,14 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, TypeVar
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.plan_store_support import (
     FakeCouchServer,
     patch_api_exception,
     plan_db_manager_on,
 )
+from yggdrasil.contract.read import is_eligible
 from yggdrasil.core.engine import Engine
 from yggdrasil.daemon.plan_execution import (
     DAEMON_CLAIM,
@@ -43,7 +44,7 @@ from yggdrasil.daemon.plan_execution import (
 from yggdrasil.flow.attempt import AttemptContext
 from yggdrasil.flow.events.emitter import EventEmitter, FileSpoolEmitter
 from yggdrasil.flow.model import FAIL_FAST_POLICY, Plan, StepResult, StepSpec
-from yggdrasil.flow.outcomes import AttemptReport
+from yggdrasil.flow.outcomes import AttemptReport, TerminationReason
 from yggdrasil.flow.step import StepContext, step
 from yggdrasil.storage.errors import PlanStoreError
 from yggdrasil.storage.plan_updates import (
@@ -51,8 +52,12 @@ from yggdrasil.storage.plan_updates import (
     FinalizationResult,
     FinalizationStatus,
 )
-from yggdrasil.storage.protocols import PlanStore
+from yggdrasil.storage.protocols import PlanChangeSource, PlanStore
 from yggdrasil.storage.sqlite import SQLiteInternalStore, SQLitePlanStore
+from yggdrasil.watchers.backends.base import RawWatchEvent
+from yggdrasil.watchers.backends.checkpoint_store import InMemoryCheckpointStore
+from yggdrasil.watchers.events import YggdrasilEvent
+from yggdrasil.watchers.plan_watcher import PlanWatcher
 
 # Upper bound for cross-thread handshakes. Never slept on.
 WAIT = 5.0
@@ -76,6 +81,17 @@ COORDINATOR_LOGGER = "yggdrasil.daemon.plan_execution.PlanExecutionCoordinator"
 
 # One transient backend failure, as the stores raise it.
 RETRYABLE = PlanStoreError("database is locked", retryable=True)
+
+# The fields that identify a finalized record, as the finalizer writes them.
+RECORD_IDENTITY = (
+    "execution_id",
+    "plan_id",
+    "plan_generation",
+    "run_token",
+    "failure_policy",
+    "outcome",
+    "termination_reason",
+)
 
 T = TypeVar("T")
 
@@ -483,6 +499,10 @@ class SQLiteBackend:
             "plans", doc["_id"], doc, bump_plan_seq=True, expected_rev=doc["_rev"]
         )
 
+    def write_count(self, doc: dict[str, Any]) -> int:
+        """Number of writes the document's revision reflects."""
+        return int(doc["_rev"])
+
 
 class CouchBackend:
     """PlanDBManager on an in-memory client enforcing CouchDB revision rules."""
@@ -503,6 +523,10 @@ class CouchBackend:
     def conditional_put(self, doc: dict[str, Any]) -> None:
         """Replace doc at the ``_rev`` it carries, as an approval actor does."""
         self.server.put_document(db="yggdrasil_plans", doc_id=doc["_id"], document=doc)
+
+    def write_count(self, doc: dict[str, Any]) -> int:
+        """Number of writes the document's revision reflects."""
+        return int(doc["_rev"].split("-")[0])
 
 
 class ExecutionTestCase(unittest.TestCase):
@@ -588,6 +612,10 @@ class ExecutionTestCase(unittest.TestCase):
         """Request a new run of the plan by raising its run token."""
         self.update(plan_id, run_token=self.stored(plan_id)["run_token"] + 1)
 
+    def write_count(self, doc: dict[str, Any]) -> int:
+        """Number of writes a stored document's revision reflects, on this backend."""
+        return self.backend.write_count(doc)
+
     # ----- running the coordinator -----
 
     def execute(
@@ -614,6 +642,53 @@ class ExecutionTestCase(unittest.TestCase):
         self.assertEqual(record["execution_id"], report.execution_id)
         self.assertEqual(record["outcome"], report.outcome.value)
         self.assertEqual(record["report"], report.to_dict())
+
+    def assert_failure_recorded(
+        self,
+        result: ExecutionResult,
+        reason: TerminationReason,
+        *,
+        run_token: int = 0,
+        policy: str = FAIL_FAST_POLICY,
+    ) -> dict[str, Any]:
+        """Assert result's failed attempt finished its request, and is recorded.
+
+        Both stored tokens are run_token, so no newer request is open. The
+        record names the attempt, its plan, generation and run_token, policy,
+        outcome ``failed`` and reason, and holds the attempt's report. The
+        plan is not eligible.
+
+        Args:
+            result: How a request was resolved; its report is the attempt's.
+            reason: How the attempt ended.
+            run_token: The request the attempt was admitted with.
+            policy: The failure policy the attempt ran under.
+
+        Returns:
+            dict[str, Any]: The stored document.
+        """
+        report = result.report
+        assert report is not None, "no attempt ran"
+        doc = self.stored(result.plan_doc_id)
+        self.assertEqual(
+            (doc["run_token"], doc["executed_run_token"]), (run_token, run_token)
+        )
+        record = doc["last_finalized_execution"]
+        self.assertEqual(
+            {field: record[field] for field in RECORD_IDENTITY},
+            {
+                "execution_id": report.execution_id,
+                "plan_id": result.plan_doc_id,
+                "plan_generation": doc["plan_generation"],
+                "run_token": run_token,
+                "failure_policy": policy,
+                "outcome": "failed",
+                "termination_reason": reason.value,
+            },
+        )
+        self.assertEqual(record["report"], report.to_dict())
+        self.assertFalse(is_eligible(doc))
+        return doc
 
 
 class ControlTestCase(ExecutionTestCase):
@@ -692,6 +767,42 @@ class ControlTestCase(ExecutionTestCase):
             self.backend.plans, "read_plan_document", side_effect=read_edited
         ):
             yield
+
+    # ----- the daemon's watcher -----
+
+    def observe(self, plan_id: str = PLAN_ID) -> list[ExecutionResult]:
+        """Have the daemon's PlanWatcher evaluate the stored plan as a change.
+
+        The watcher hands each event it emits to the coordinator, as the
+        daemon's handler does, and the cycles it starts are awaited.
+
+        Args:
+            plan_id: The plan whose stored document changed.
+
+        Returns:
+            list[ExecutionResult]: How each request the watcher handed over
+            was resolved; empty when it handed none over.
+        """
+        submitted: list[asyncio.Future[ExecutionResult]] = []
+
+        def on_event(event: YggdrasilEvent) -> None:
+            plan_doc_id = event.payload["plan_doc_id"]
+            submitted.append(self.coordinator.submit(plan_doc_id, DAEMON_CLAIM))
+
+        watcher = PlanWatcher(
+            on_event=on_event,
+            plan_store=self.backend.plans,
+            change_source=Mock(spec=PlanChangeSource),
+            checkpoint_store=InMemoryCheckpointStore(),
+            execution_authority_filter="daemon",
+        )
+        change = RawWatchEvent(id=plan_id, doc=self.raw(plan_id), seq=None)
+
+        async def scenario() -> list[ExecutionResult]:
+            await watcher._evaluate_change(change)
+            return [await asyncio.shield(future) for future in submitted]
+
+        return run_bounded(scenario())
 
     # ----- assertions -----
 

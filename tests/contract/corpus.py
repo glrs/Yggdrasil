@@ -1091,6 +1091,40 @@ def _finalized_plans(corpus: _Corpus, workspaces: _Workspaces) -> None:
         ),
     )
 
+    workspace = workspaces.open("fail_fast_failure")
+    planned = _planned(
+        make_plan(spec("demux"), spec("qc", "demux"), plan_id="pln_fail_fast"),
+        auto_run=True,
+    )
+    attempt = workspace.attempt(
+        planned, TerminationReason.FAILED_FAST, {"demux": _duplicate_lane}
+    )
+    corpus.add(
+        "plan_document/fail_fast_failure.json",
+        workspace.finalized(attempt),
+        scenario="fail_fast, finalized first failure",
+        provenance=(
+            "build_finalized_document, recording the engine's attempt, which "
+            "stopped at the failure of demux with qc unreached"
+        ),
+    )
+
+    workspace = workspaces.open("fail_fast_dependency_cycle")
+    cycle = make_plan(
+        spec("demux", "qc"), spec("qc", "demux"), plan_id="pln_fail_fast_cycle"
+    )
+    attempt = workspace.attempt(
+        _planned(cycle, auto_run=True), TerminationReason.PREFLIGHT_REJECTED
+    )
+    corpus.add(
+        "plan_document/fail_fast_preflight_rejected.json",
+        workspace.finalized(attempt),
+        scenario="fail_fast, finalized preflight rejection (dependency cycle)",
+        provenance=(
+            "build_finalized_document, recording the engine's preflight rejection"
+        ),
+    )
+
     # A realm planned a step whose ID is not a string. The builder stores the
     # plan as given, the coordinator admits it (the field is present), and
     # preflight rejects it: the document does not conform, its report does.

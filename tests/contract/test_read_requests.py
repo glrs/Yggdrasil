@@ -38,16 +38,30 @@ OTHER_GENERATION = "0123456789abcdef0123456789abcdef"
 # Every enum value the finalizer can pass, and policies known and unknown.
 POLICIES = ("fail_fast", "continue_independent", "retry_forever", "")
 
+# The policies the comparison with the released rule runs over: both known
+# ones, an unknown word, the empty string, and none at all.
+COMPARED_POLICIES = ("fail_fast", "continue_independent", "retry_forever", "", None)
 
-def finishes_request_with_enums(
+# The two endings on which the rule differs from the one v0.6.0 released:
+# a failed attempt, stopped at its first step failure or rejected by preflight,
+# under fail_fast. Each finishes its request; under the released rule neither
+# did.
+CHANGED_ENDINGS = {
+    ("failed", "failed_fast", "fail_fast"),
+    ("failed", "preflight_rejected", "fail_fast"),
+}
+
+
+def finishes_request_as_released(
     outcome: ExecutionOutcome,
     termination_reason: TerminationReason,
-    failure_policy: str,
+    failure_policy: str | None,
 ) -> bool:
-    """Return the enum truth table the finalizer has always applied.
+    """Return the rule as v0.6.0 released it, on the enums: a test oracle only.
 
-    Copied verbatim, so the comparison stays meaningful whatever the
-    finalizer's own function later delegates to.
+    The finalizer's own enum truth table of that release, copied verbatim. No
+    production code holds it. It is kept to show exactly where the rule that
+    this code applies differs from it.
     """
     if outcome is ExecutionOutcome.SUCCEEDED:
         return termination_reason is TerminationReason.COMPLETED
@@ -87,7 +101,7 @@ def finalized(
 
 
 class TestFinishesRequest(unittest.TestCase):
-    """Which endings finish a request: today's truth table, on plain strings."""
+    """Which endings finish a request: the rule's table, on plain strings."""
 
     def test_a_successful_completion_finishes_under_any_policy(self):
         for name, policy in (
@@ -119,25 +133,57 @@ class TestFinishesRequest(unittest.TestCase):
                 with self.subTest(reason=str(reason), policy=policy):
                     self.assertIs(finishes_request("succeeded", reason, policy), False)
 
-    def test_a_drained_or_rejected_failure_finishes_only_continue_independent(self):
-        for reason in ("completed", "preflight_rejected"):
-            with self.subTest(reason):
+    def test_a_failure_finishes_on_four_rows_of_the_table(self):
+        """A failed attempt finishes by how it ended and under which policy.
+
+        Drained or rejected under ``continue_independent``, and stopped at
+        its first failure or rejected under ``fail_fast``: finished. The two
+        pairings no engine produces finish nothing: ``completed`` under
+        ``fail_fast``, and ``failed_fast`` under ``continue_independent``.
+        """
+        finishing = {
+            ("completed", "continue_independent"),
+            ("preflight_rejected", "continue_independent"),
+            ("failed_fast", "fail_fast"),
+            ("preflight_rejected", "fail_fast"),
+        }
+        for reason, policy in itertools.product(
+            ("completed", "preflight_rejected", "failed_fast"),
+            ("fail_fast", "continue_independent"),
+        ):
+            with self.subTest(reason=reason, policy=policy):
                 self.assertIs(
-                    finishes_request("failed", reason, "continue_independent"), True
+                    finishes_request("failed", reason, policy),
+                    (reason, policy) in finishing,
                 )
-                for policy in (
-                    "fail_fast",
-                    "retry_forever",
-                    "Continue_Independent",
-                    "",
-                    None,
-                    ["continue_independent"],
-                    {},
-                ):
+
+    def test_a_failure_under_no_known_policy_finishes_nothing(self):
+        """Under a policy unknown, misspelled, empty, absent or not text: nothing."""
+        for reason in ("completed", "preflight_rejected", "failed_fast"):
+            for policy in (
+                "retry_forever",
+                "Continue_Independent",
+                "FAIL_FAST",
+                "fail_fast ",
+                "",
+                None,
+                ["fail_fast"],
+                ["continue_independent"],
+                {},
+                1,
+            ):
+                with self.subTest(reason=reason, policy=repr(policy)):
                     self.assertIs(finishes_request("failed", reason, policy), False)
 
     def test_a_failure_ending_any_other_way_finishes_nothing(self):
-        for reason in ("failed_fast", "cancelled", "orchestration_error", "x", None, 1):
+        for reason in (
+            "cancelled",
+            "orchestration_error",
+            "Failed_Fast",
+            "x",
+            None,
+            1,
+        ):
             for policy in ("fail_fast", "continue_independent"):
                 with self.subTest(reason=str(reason), policy=policy):
                     self.assertIs(finishes_request("failed", reason, policy), False)
@@ -171,20 +217,33 @@ class TestFinishesRequest(unittest.TestCase):
             with self.subTest(value=name, position=position):
                 self.assertIsInstance(finishes_request(*arguments), bool)
 
-    def test_it_agrees_with_the_enum_truth_table_on_every_enum_input(self):
+    def test_it_differs_from_the_released_rule_on_exactly_two_endings(self):
+        """The helper and its adapter answer as v0.6.0 did, but on two endings.
+
+        On every enum input they answer as the released rule, except on the
+        two changed endings, where they answer yes and it answered no. The
+        differing inputs are collected and compared as a set, with both
+        answers, so a third difference fails as surely as a missing one.
+        """
+        changed = {(*ending, False, True) for ending in CHANGED_ENDINGS}
+        differing = {"helper": set(), "adapter": set()}
         for outcome, reason, policy in itertools.product(
-            ExecutionOutcome, TerminationReason, POLICIES
+            ExecutionOutcome, TerminationReason, COMPARED_POLICIES
         ):
-            with self.subTest(
-                outcome=outcome.value, reason=reason.value, policy=policy
-            ):
-                expected = finishes_request_with_enums(outcome, reason, policy)
-                self.assertIs(
-                    finishes_request(outcome.value, reason.value, policy), expected
-                )
-                self.assertIs(
-                    plan_updates.finishes_request(outcome, reason, policy), expected
-                )
+            released = finishes_request_as_released(outcome, reason, policy)
+            answers = {
+                "helper": finishes_request(outcome.value, reason.value, policy),
+                "adapter": plan_updates.finishes_request(outcome, reason, policy),
+            }
+            for caller, answer in answers.items():
+                self.assertIsInstance(answer, bool)
+                if answer is not released:
+                    differing[caller].add(
+                        (outcome.value, reason.value, policy, released, answer)
+                    )
+        for caller, found in differing.items():
+            with self.subTest(caller):
+                self.assertEqual(found, changed)
 
 
 class TestRequestStateRows(ReaderTestCase):

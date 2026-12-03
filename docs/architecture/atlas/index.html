@@ -766,7 +766,7 @@ var INFO={
  wm:{t:'WatcherManager',w:'It decides which raw changes matter, and to whom.',p:['Resolves each WatchSpec’s connection name to a concrete endpoint.','Evaluates the spec’s filter on every raw event.','On a match, builds scope and payload and emits a `YggdrasilEvent`.']},
  core:{t:'YggdrasilCore',w:'The orchestrator: it discovers realms, wires watchers, routes events and stores plans.',p:['Keeps the subscriptions: event type to handlers, narrowed by realm and handler when the event says so.','Builds the planning context, awaits the handler, then persists every draft it returns.','A handler that raises is logged; other handlers and events carry on.'],x:'It never runs a plan inline. Execution always starts from the plan store, which is what keeps approval and rerun on a single path.'},
  pw:{t:'PlanWatcher',w:'It watches the plan store and hands over each plan that has just become eligible.',p:['Eligible: supported family, valid tokens, `approved`, and `run_token` above `executed_run_token`.','The daemon takes plans of `daemon` authority. A run-once session takes only its own.','Warns about a plan somebody has to repair. Skips drafts and finished requests quietly.'],x:'It resumes from its checkpoint. With no checkpoint it starts from now, so plans approved earlier are not picked up until they change.'},
- coord:{t:'Execution coordinator',w:'It owns everything between a plan that may be eligible and a result that is recorded.',p:['Admission from one fresh read, in order: family, authority, eligibility, required fields.','At most one attempt per plan in this process. A request that arrives meanwhile is checked again afterwards, not dropped.','Finalization writes outcome and executed token together, conditionally, in at most three tries.','On shutdown the running step finishes and no new step starts.'],x:'A result that cannot be recorded is kept pending in memory only. A restart loses it, and the request may then run again.'},
+ coord:{t:'Execution coordinator',w:'It owns everything between a plan that may be eligible and a result that is recorded.',p:['Admission from one fresh read, in order: family, authority, eligibility, required fields.','At most one attempt per plan in this process. A request that arrives meanwhile is checked again afterwards, not dropped.','Finalization writes outcome and executed token together, conditionally, in at most three tries.','On shutdown the running step finishes and no new step starts.'],x:'A result whose recording cannot be confirmed is kept pending, in memory only. A restart loses it and nothing else: what the plan document then holds decides whether the request is finished or runs again.'},
  engine:{t:'Engine',w:'It runs one attempt at a plan.',p:['Preflight first: IDs, dependencies, cycles, policy, outputs, callables. A rejected plan runs nothing.','Steps run one at a time, in dependency order. List order only breaks ties.','Fingerprint = parameters + input digests + declared outputs. A matching marker with every output present means the step is reused.','`fail_fast` stops at the first failure. `continue_independent` blocks the dependents and finishes everything else.'],x:'Retries are not implemented: a transient error is recorded as a failure.'},
  opsc:{t:'Ops consumer',w:'It folds the event spool into one status snapshot per plan.',p:['Runs periodically in the daemon, and once when a run-once session ends.','Shows the latest observed attempt: the one whose execution ID orders highest.','Writes a snapshot only when its content changed.'],x:'An attempt that ended without a report keeps showing as running until a newer attempt is observed.'},
  coordb:{t:'yggdrasil',w:'The coordination store. It holds watcher checkpoints, so each feed resumes where it stopped.',p:['One checkpoint per watched feed, the plan store’s own feed included.','Checkpoint conflicts are the hint that two daemons share one database environment, which is unsupported.']},
@@ -817,8 +817,8 @@ var INSIDE={
     ['c2','A task of its own','Each plan is coordinated in its own task, shielded from cancellation. Stopping a caller never unwinds a running attempt.']]},
    {name:'Read and admit',sub:'One plain read decides everything. The event that prompted it decides nothing.',rows:[
     ['a1','Read the stored document','A read that writes nothing. It counts only if it returns this plan’s own document, with a revision.','keep','ADMISSION_FAILED','A storage failure proves nothing about the plan. It stays eligible.'],
-    ['a2','Supported family?','`schema_version` is checked before anything else the document says.','stop','UNSUPPORTED_DOCUMENT','Not executed. A result still waiting to be recorded for it is dropped.'],
-    ['a3','An unrecorded result waiting?','An earlier result that could not be recorded is settled first. Then the document is read again.','keep','FINALIZATION_PENDING','Still unrecorded: the plan is not executed.'],
+    ['a2','Supported family?','`schema_version` is checked before anything else the document says.','stop','UNSUPPORTED_DOCUMENT','Not executed. A result kept pending for it is dropped.'],
+    ['a3','A result kept pending?','A result kept pending from an earlier attempt is settled first, from this read or with a newer request’s round of tries. Then the document is read again.','keep','FINALIZATION_PENDING','Still pending: the plan is not executed.'],
     ['a4','Exists, and mine to run?','Authority and owner must match the caller: the daemon, or one run-once session.','stop','NOT_FOUND · NOT_AUTHORIZED'],
     ['a5','Eligible?','Tokens a valid pair, `status` approved, `run_token` above `executed_run_token`.','stop','NOT_ELIGIBLE','Nothing is reserved, published or written.'],
     ['a6','An executable request?','Every execution field present on the plan and on each step, a known failure policy, its own plan ID, a generation. No default stands in for a missing field.','keep','INVALID_DOCUMENT','Nothing ran. The plan stays eligible until someone repairs it.'],
@@ -831,24 +831,25 @@ var INSIDE={
    {name:'Interpret the report',sub:'The termination reason decides whether the request is finished. The type of an exception never does.',rows:[
     ['i1','Every step succeeded or was reused','','ok','finished · succeeded'],
     ['i2','Drained with failures','Only under `continue_independent`: everything that could run did.','ok','finished · failed','Running it again unchanged would not help, so the token is consumed.'],
-    ['i3','Rejected by preflight','Finished and failed under `continue_independent`. Not finished under `fail_fast`.'],
-    ['i4','Stopped at the first failure','Under `fail_fast`. An orchestration error ends the same way under either policy.','keep','UNFINISHED','Nothing recorded. The plan stays eligible.'],
+    ['i3','Rejected by preflight','Under either policy. The same plan would be rejected again.','ok','finished · failed'],
+    ['i4','Stopped at the first failure','Under `fail_fast`: the steps after it are never reached.','ok','finished · failed','The token is consumed: it runs again only on a new request.'],
+    ['i6','Aborted by an infrastructure failure','An orchestration error, under either policy, such as an unwritable event spool or a step module that fails to import.','keep','UNFINISHED','Nothing recorded. The plan stays eligible.'],
     ['i5','Interrupted before it drained','By shutdown, or by a step raising its own cancellation.','keep','CANCELLED','Nothing recorded. The plan stays eligible.']]},
    {name:'Record the result',sub:'Only a finished request gets here. The plan is reread and judged again before every write.',rows:[
     ['r1','Same family, same generation?','The document must still be the version that was admitted.','drop','SUPERSEDED','Dropped for good. The report stays in the event spool.'],
     ['r2','Authority unchanged, not recorded by another?','','drop','SUPERSEDED'],
     ['r3','Tokens valid, before and after?','The stored pair must be valid, and so must the pair this write would leave.','keep','FINALIZATION_PENDING','Kept in memory until the document changes.'],
     ['r4','Conditional write','Outcome and `executed_run_token` together, on the revision just read. A lost race or a transient error is tried again: three tries, 0.5 s then 1 s apart.','ok','FINALIZED','The token is consumed.'],
-    ['r5','Tries used up','Or a storage error that cannot be retried.','keep','FINALIZATION_PENDING','The plan is not executed again while it is pending. A restart loses it.'],
+    ['r5','Tries used up','Or a storage error that cannot be retried.','keep','FINALIZATION_PENDING','Whether the write landed is not known. The plan is not executed again while the result is pending. A restart loses it, and the plan document then decides.'],
     ['r6','Check the plan again','If a request arrived meanwhile, it is admitted from a fresh read.']]}],
   cases:[
    {label:'A healthy approved plan',path:CS.concat(['i1','r1','r2','r3']),end:['r4'],story:'Claimed, admitted from one read, run, interpreted as finished, and recorded with a single conditional write. The run token is consumed.'},
    {label:'A stale event for a draft',path:['c1','c2','a1','a2','a4'],end:['a5'],story:'The event only says that the document changed. The read shows a draft, so the request ends as not eligible. Nothing was reserved, published or written, and the plan is looked at again the next time it changes.'},
    {label:'A second request during a run',end:['c1','a7','r6'],story:'The plan is in flight, so the request waits. When the cycle ends, the plan is read again. A newer request runs. The request that was just attempted is a duplicate and is not run twice.'},
    {label:'The plan is regenerated mid-run',path:CS.concat(['i1']),end:['r1'],story:'The attempt finishes its request, but the reread shows another generation. A result is never recorded onto a version that did not run, so it is dropped as superseded. The new generation waits for its own approval.'},
-   {label:'The plan store fails at the end',path:CS.concat(['i1','r1','r2','r3']),end:['r4','r5','a3'],story:'After three tries the result is kept in memory, and other plans carry on. This plan is not executed again while the result is pending: the next newer request settles it first. A restart loses it, and the request may then run again.'},
+   {label:'The plan store fails at the end',path:CS.concat(['i1','r1','r2','r3']),end:['r4','r5','a3'],story:'After three tries nothing has confirmed the write, so the result is kept in memory, and other plans carry on. A write can land and lose its acknowledgement, so whether the plan document holds the result is not known. This plan is not executed again while the result is pending: a newer request first gets one more round of tries to record it. A restart loses the pending result and nothing else: what the plan document then holds decides.'},
    {label:'The daemon stops mid-run',path:CS,end:['s4','i5'],story:'No new step starts and the running step finishes. If that drained the plan, the result is recorded as usual. If not, the attempt ends as cancelled: nothing is recorded and the plan stays eligible.'},
-   {label:'A step fails under fail_fast',path:CS,end:['i4'],story:'The attempt stops at the failure and the request is not finished, so the tokens do not move. Nothing retries on a timer. The plan runs again the next time its document changes.'},
+   {label:'A step fails under fail_fast',path:CS.concat(['i4','r1','r2','r3']),end:['r4'],story:'The attempt stops at the failure, and the request is finished, as failed: the outcome and the executed token are recorded together. Nothing runs it again by itself: it runs again only on a new request.'},
    {label:'A newer release wrote the plan',path:['c1','c2','a1'],end:['a2'],story:'Family 2 is unknown to this release, so the plan is not executed and nothing is written. Normally PlanWatcher never hands such a plan over. This check covers a document that changed after the watcher saw it.'}]},
  engine:{title:'Inside the engine',seq:true,
   lede:'One attempt at one plan. It checks the whole plan before touching anything, then evaluates one step at a time and records honestly how each one ended.',
@@ -924,7 +925,7 @@ var INSIDE={
    {label:'Approved, then the inputs change',end:['u1','g2','g3'],story:'Alice approves generation A. Corrected inputs make Yggdrasil plan again under the same ID. Generation B carries no approval, because Alice never saw B. It waits as a draft, or runs at once if the realm sets `auto_run`.'},
    {label:'An operator adds a ticket number',end:['u3','g4'],story:'A field named `x_ops_ticket` can never collide with a contract field. Approval, rerun and the finalizer keep it as read. A regeneration drops it, like every field planning does not write.'},
    {label:'A newer release wrote family 2',end:['v2','g5'],story:'This release shows what it can, labelled as unsupported. It does not say whether the plan is approved, does not approve or run it, and planning refuses to replace it with an older family-1 document.'},
-   {label:'Someone edits run_token to "5"',end:['d4','f1'],story:'The tokens are no longer a valid pair: both must be JSON integers. Nothing is defaulted or converted, so the plan is not eligible, and a result waiting to be recorded stays pending until the pair is valid again.'},
+   {label:'Someone edits run_token to "5"',end:['d4','f1'],story:'The tokens are no longer a valid pair: both must be JSON integers. Nothing is defaulted or converted, so the plan is not eligible, and a result kept pending for it is not retried while the pair is invalid.'},
    {label:'A plan from before the contract',end:['v3','g2'],story:'It has no `schema_version`, so it is never read as family 1 and never executed or approved. The next time its realm plans it, the document is replaced by a family-1 one with a new generation.'}]},
  watch:{title:'Inside watching',seq:true,
   lede:'From a row in a database’s change feed to a handler being asked to plan. Two parts share the work: one backend per connection, and the WatcherManager above them.',
@@ -1122,7 +1123,7 @@ var INSIDE={
    ['q1','Approve the draft and let it run to a recorded success.'],
    ['q2','Request a rerun of that success: every step is reused.'],
    ['q3','Under `continue_independent`, fail a lane 1 step and watch lane 2 finish.'],
-   ['q4','Under `fail_fast`, fail a step: the request stays unfinished.'],
+   ['q4','Under `fail_fast`, fail a step: the request is finished, as failed.'],
    ['q5','Replan an approved plan: the approval does not carry over.'],
    ['q6','Replan while an attempt is running: its result is dropped.']
   ];
@@ -1266,10 +1267,7 @@ var INSIDE={
     });
   }
   function finalize(cap,stopped){
-    if(stopped){
-      say('`fail_fast` stopped the attempt at the first failure. The request is not finished, so nothing is written to the plan: the tokens stay as they were and the plan stays eligible. Nothing retries on a timer. It runs again the next time the plan document changes, for example when you request a rerun.');
-      quest('q4');
-    }else if(P.gen!==cap.gen){
+    if(P.gen!==cap.gen){
       log('bad','finalize refused','superseded: the plan was regenerated');
       say('The attempt finished, but the plan was regenerated while it ran. A result is never recorded onto a different generation, so this one is dropped as superseded. Its report stays in the event spool, and the snapshot still shows the attempt.');
       quest('q6');
@@ -1281,10 +1279,12 @@ var INSIDE={
         say(all?'Every step still had a valid success: same fingerprint, declared outputs present. Nothing was executed, and the request is recorded as finished and succeeded.':'Every step succeeded or was reused. The coordinator recorded the outcome and the executed token together, in one conditional write. `status` stays `approved`: it never turns into an outcome.');
         quest('q1');if(all){quest('q2');}
       }else{
-        say('Under `continue_independent` the failure blocked only its dependents, and every other branch ran. The request is finished with outcome `failed`, so the tokens are now equal. It will not run again by itself, and approving again changes nothing: it needs a new request.');
+        var how=stopped?'`fail_fast` stopped the attempt at the first failure, and the steps after it were never reached.':'Under `continue_independent` the failure blocked only its dependents, and every other branch ran.';
+        say(how+(P.run_token>cap.token?' The result is recorded for `run_token` '+cap.token+', the request this attempt ran for, with outcome `failed`. The newer request, `run_token` '+P.run_token+', is still open, and the plan runs for it next.':' The request is finished with outcome `failed`, so the tokens are now equal. It will not run again by itself, and approving again changes nothing: it needs a new request.'));
+        if(stopped){quest('q4');}
         var l2=['lane_2__execute_demux','lane_2__upload_results'].every(function(id){return A.steps[id]==='succeeded'||A.steps[id]==='reused';});
         var l1=A.steps.lane_1__execute_demux==='failed'||A.steps.lane_1__upload_results==='failed';
-        if(l1&&l2){quest('q3');}
+        if(!stopped&&l1&&l2){quest('q3');}
       }
     }
     busy=false;render();

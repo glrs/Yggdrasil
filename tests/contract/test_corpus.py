@@ -43,8 +43,10 @@ from tests.contract.corpus import (
 from tests.contract.support import problems
 from tests.execution_support import directory_tree
 from yggdrasil.config.loader import ConfigLoader
-from yggdrasil.contract import PLAN_STATUS
+from yggdrasil.contract import PLAN_DOCUMENT, PLAN_STATUS
 from yggdrasil.contract.controls import token_pair
+from yggdrasil.contract.fields import FAILED, FAILURE_POLICIES, TERMINATION_REASONS
+from yggdrasil.contract.read import finishes_request
 from yggdrasil.contract.schema import ContractError, validate
 
 # The fields planning writes. A new generation carries nothing else: no actor
@@ -227,6 +229,41 @@ class TestCurrentEdition(unittest.TestCase):
                 "The current edition differs from what this release's writers "
                 f"produce:\n{found.describe()}\n{REGENERATE}"
             )
+
+    def test_each_way_a_failure_finishes_its_request_has_an_example(self):
+        # Taking a scenario out of the writer and writing the edition again
+        # keeps the files, the manifest and a rebuild in agreement, so the
+        # tests above cannot see an example go. This one holds the edition to
+        # the rule: each failed ending that finishes its request is recorded
+        # by a valid plan document. A success finishes its request under any
+        # policy value, which no set of examples covers.
+        finishing = {
+            (FAILED, reason, policy)
+            for reason in TERMINATION_REASONS
+            for policy in FAILURE_POLICIES
+            if finishes_request(FAILED, reason, policy)
+        }
+        recorded = set()
+        for entry in self.entries:
+            if entry["kind"] != PLAN_DOCUMENT or entry["expectation"] != VALID:
+                continue
+            record = self.document(entry["file"]).get("last_finalized_execution")
+            if record is not None:
+                recorded.add(
+                    (
+                        record["outcome"],
+                        record["termination_reason"],
+                        record["failure_policy"],
+                    )
+                )
+        self.assertTrue(finishing)
+        self.assertEqual(
+            finishing - recorded,
+            set(),
+            "No valid plan document of the current edition records these "
+            "endings. Add a scenario for each to tests/contract/corpus.py, then "
+            "regenerate the edition with `python -m tests.contract.corpus --write`.",
+        )
 
     def test_a_rebuild_does_not_depend_on_where_it_runs(self):
         with TemporaryDirectory() as directory:

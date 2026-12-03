@@ -160,8 +160,10 @@ plan = Plan(
 
 | Policy | Use it when | After a failure |
 |---|---|---|
-| `fail_fast` (default) | Any failure makes the rest of the plan pointless | The attempt stops. The request stays eligible and runs again the next time the plan changes |
-| `continue_independent` | The plan holds independent branches, such as one per lane or sample, that should finish even if another fails | Steps depending on the failure are blocked, and the rest runs. The attempt ends failed, and its request is finished: running it again takes a new request (see [Plan Execution](../reference/plan_execution.md#requesting-a-rerun)) |
+| `fail_fast` (default) | Any failure makes the rest of the plan pointless | The attempt stops. Steps not run yet are never reached |
+| `continue_independent` | The plan holds independent branches, such as one per lane or sample, that should finish even if another fails | Steps depending on the failure are blocked, and the rest runs |
+
+Under both policies the attempt then ends failed, and its request is finished: running it again takes a new request (see [Plan Execution](../reference/plan_execution.md#requesting-a-rerun)). The policies differ in what the attempt does after a failure, not in what the failure does to the request.
 
 An unknown policy is rejected, never downgraded to `fail_fast`. A realm that sets `failure_policy` must require a Yggdrasil version that supports it. An older one would not run the plan as a continuation plan.
 

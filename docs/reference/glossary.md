@@ -92,7 +92,7 @@ How a step ended in one attempt: `succeeded`, `reused` (an earlier success was r
 One run of a plan, identified by an `execution_id`: its UTC timestamp to the microsecond and four hex characters, such as `20260924T120000000001Z_c68e`. The ID is allocated and its attempt directory reserved before the attempt publishes anything. IDs order a plan's attempts, within the limits described in [Execution IDs and attempt order](../flow_api/overview.md#execution-ids-and-attempt-order). Every event an attempt publishes carries its ID and is filed in that directory. When it ends, it publishes its report, unless event publication has already failed (see [Attempt reports](../flow_api/overview.md#attempt-reports)).
 
 ### Run token
-`run_token` on a plan document is its latest execution request. `executed_run_token` is the latest request that was finished, which for a `continue_independent` plan may have failed. Raising `run_token` requests a rerun. See [Plan Execution](plan_execution.md).
+`run_token` on a plan document is its latest execution request. `executed_run_token` is the latest request that was finished, which may have failed, under either policy. Raising `run_token` requests a rerun. See [Plan Execution](plan_execution.md).
 
 ### Plan generation
 `plan_generation`, an opaque ID naming one planned version of a plan. Approval and run-token changes keep it; regenerating the plan replaces it, so a result is never recorded onto a different version of the plan than the one that ran.

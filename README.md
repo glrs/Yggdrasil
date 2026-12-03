@@ -61,7 +61,7 @@ Realms are the extension point for domain-specific workflow logic. External real
 
 ## Contributing
 
-Contributions are welcome. Open pull requests against the `dev` branch. Format with `black`, lint with `ruff`, type-check with `mypy`. Install both hook stages so checks fire automatically:
+Contributions are welcome. Open pull requests against the `dev` branch. While a release branch (`release/<name>`, such as `release/next`) is open, that release's pull requests go to it instead. Format with `black`, lint with `ruff`, type-check with `mypy`. Install both hook stages so checks fire automatically:
 
 ```bash
 pre-commit install                        # commit-time: formatting, linting, mypy on staged files

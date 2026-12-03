@@ -86,5 +86,8 @@ release:
    unchanged, in their order, serialized like every corpus file.
 6. Runs `pytest tests/contract/test_corpus.py`, then commits the edition
    with the release's changes.
-7. Tags a commit that contains the edition: that commit, or a merge that
+7. Runs the release check on the commit to be tagged, `python -m
+   tests.contract.release_check`, and tags only if it passes. A pull request
+   whose release check is red is not merged into `dev` or `main`.
+8. Tags a commit that contains the edition: that commit, or a merge that
    includes it. A published tag is never moved to add a baseline later.

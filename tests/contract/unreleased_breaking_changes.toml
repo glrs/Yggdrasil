@@ -1,0 +1,23 @@
+# Unreleased breaking changes of the document contract.
+#
+# Each [[change]] is a change on this branch that is incompatible with a
+# compatibility family that has been released, and that no release carries
+# yet. While planning still writes an entry's released_family for its kind,
+# a commit that holds the entry is not merged into dev or main, not tagged
+# and not published: that would release the change under a family whose
+# meaning is already fixed. `python -m tests.contract.release_check` reports
+# such a commit, and so does the "Release check" workflow. They report;
+# nothing refuses the merge or the tag.
+#
+# An entry stays until planning writes a new family for its kind.
+
+[[change]]
+kind = "plan_document"
+released_family = 1
+summary = """\
+Under fail_fast, a first step failure and a preflight rejection finish \
+their execution request, as failed: the plan document records the result \
+and the executed token together, and the plan runs again only on a new \
+request. A program of v0.6.0 does not know this: given such a plan with an \
+open request, its executor leaves the request open after the failure and \
+runs the plan again whenever its document changes."""

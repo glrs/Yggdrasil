@@ -125,7 +125,10 @@ class PlanStore(Protocol):
         to one status: COMMITTED, ALREADY_COMMITTED (this execution's
         completion was already recorded), CONFLICT (still valid, retry),
         SUPERSEDED (never retry), or INVALID_CONTROL_STATE (not until the
-        plan's tokens change).
+        plan's tokens change). A recorded result, COMMITTED or
+        ALREADY_COMMITTED, carries the plan's ``run_token`` in the document
+        that holds the completion, so a caller can tell whether a newer
+        request is open.
 
         Raises:
             PlanStoreError: If the storage backend fails, or a read answers

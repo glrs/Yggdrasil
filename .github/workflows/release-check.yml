@@ -1,0 +1,29 @@
+# Reports an unreleased breaking change on its way into dev or main, or under
+# a tag (tests/contract/release_check.py says what is checked). It reports
+# only: a red run stops neither a merge nor a tag. It does not run for pull
+# requests into release branches, where such a change belongs.
+name: Release check
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    tags: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  release-check:
+    name: No unreleased breaking change under a released family
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      # Importing yggdrasil reads the installed package's version.
+      - run: pip install .
+      - run: python -m tests.contract.release_check

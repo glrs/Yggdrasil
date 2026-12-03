@@ -30,6 +30,7 @@ from tests.contract.support import (
 from tests.execution_support import REALM, CouchBackend, SQLiteBackend
 from tests.plan_store_support import (
     DRAINED_FAILURE,
+    FAILED_FAST,
     PREFLIGHT_REJECTED,
     SCOPE,
     SUCCEEDED,
@@ -459,6 +460,37 @@ class StoredDocumentScenarios:
                 self.assertTrue(result.recorded, result.message)
                 document = self.stored(plan.plan_id)
                 self.assertIn("last_finalized_execution", document)
+                assert_conforms(self, PLAN_DOCUMENT, document)
+
+    def test_recording_a_fail_fast_failure_keeps_a_plan_conforming(self):
+        """A fail_fast plan that conformed before its attempt conforms after it.
+
+        Its first failure, and its preflight rejection, are recorded as any
+        finished request is.
+        """
+        for plan, ending in (
+            (make_plan("pln_failed_fast"), FAILED_FAST),
+            (make_plan("pln_rejected_fast"), PREFLIGHT_REJECTED),
+        ):
+            with self.subTest(ending=ending):
+                self.plans.save_plan(plan, "test_realm", dict(SCOPE), auto_run=True)
+                before = self.stored(plan.plan_id)
+                assert_conforms(self, PLAN_DOCUMENT, before)
+                request = finalization_for(before, ending=ending)
+
+                result = self.plans.finalize_execution(request)
+
+                self.assertTrue(result.recorded, result.message)
+                document = self.stored(plan.plan_id)
+                record = document["last_finalized_execution"]
+                self.assertEqual(
+                    (
+                        record["failure_policy"],
+                        record["outcome"],
+                        record["termination_reason"],
+                    ),
+                    ("fail_fast", "failed", ending),
+                )
                 assert_conforms(self, PLAN_DOCUMENT, document)
 
     def test_finalizing_keeps_a_foreign_field_without_certifying_it(self):

@@ -21,7 +21,7 @@ Plan documents in tests come from the builders (`build_plan_document`, `save_pla
 
 Pre-commit hooks: ruff/black/mypy at commit time, full mypy + full pytest at push time (`pre-commit install` and `pre-commit install --hook-type pre-push`). Locked deps are regenerated with `pip-compile --strip-extras -o requirements/lock.txt`.
 
-PRs go against the `dev` branch. Version comes from git tags via setuptools-scm.
+PRs go against the `dev` branch. While a release branch (`release/<name>`, such as `release/next`) is open, that release's PRs go to it instead. Version comes from git tags via setuptools-scm.
 
 ## Architecture
 
